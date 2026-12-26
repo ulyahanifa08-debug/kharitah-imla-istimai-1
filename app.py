@@ -345,7 +345,7 @@ DATA_SOAL = {
 
 
 # ---------------------------------------------------------------------------
-# 3. MESIN AUDIO: FILE LOKAL / GOOGLE DRIVE / GENERATOR TTS OTOMATIS
+# 3. MESIN AUDIO: FILE LOKAL / GOOGLE DRIVE / GENERATOR TTS OTOMATIS (PARALEL)
 # ---------------------------------------------------------------------------
 def safe_play_audio(audio_data, fmt: str = "audio/mp3", autoplay: bool = False):
     if autoplay:
@@ -409,15 +409,18 @@ def _run_async(coro):
         return pool.submit(asyncio.run, coro).result()
 
 
-async def _edge_tts_bytes(text: str, voice: str, rate_str: str) -> bytes:
+async def _edge_tts_bytes(text: str, voice: str, rate_str: str, timeout_s: float = 10.0) -> bytes:
     import edge_tts
 
-    comm = edge_tts.Communicate(text=text, voice=voice, rate=rate_str)
-    buf = io.BytesIO()
-    async for chunk in comm.stream():
-        if chunk.get("type") == "audio":
-            buf.write(chunk["data"])
-    data = buf.getvalue()
+    async def _collect() -> bytes:
+        comm = edge_tts.Communicate(text=text, voice=voice, rate=rate_str)
+        buf = io.BytesIO()
+        async for chunk in comm.stream():
+            if chunk.get("type") == "audio":
+                buf.write(chunk["data"])
+        return buf.getvalue()
+
+    data = await asyncio.wait_for(_collect(), timeout=timeout_s)
     if not data:
         raise RuntimeError("edge-tts mengembalikan audio kosong.")
     return data
@@ -453,7 +456,7 @@ def synthesize_segment(text: str, voice: str, rate_pct: int, engine: str = "edge
             cpath.write_bytes(data)
             return data, "edge"
         except Exception:
-            # Fallback otomatis ke gTTS bila edge-tts gagal/dibatasi
+            # Fallback otomatis ke gTTS bila edge-tts gagal/timeout/dibatasi
             engine = "gtts"
 
     slow_flag = rate_pct <= -15
@@ -486,7 +489,7 @@ def build_full_dictation_mp3(
     write_pause_s: int,
     engine_pref: str = "edge",
 ) -> tuple[bytes, str]:
-    """Menggabungkan muqaddimah, semua soal (berulang + jeda hening), dan penutup menjadi 1 file MP3."""
+    """Menggabungkan muqaddimah, semua soal (paralel & cepat), dan penutup menjadi 1 file MP3."""
     if not has_audio_merger():
         raise RuntimeError(
             "Penggabungan audio penuh membutuhkan `ffmpeg` (tambahkan `ffmpeg` di file `packages.txt`) "
@@ -496,28 +499,45 @@ def build_full_dictation_mp3(
     from pydub import AudioSegment
 
     cfg = DATA_SOAL[bab]["levels"][level_id]
-    active_engine = engine_pref
 
-    def synth_seg(txt: str) -> AudioSegment:
-        nonlocal active_engine
-        raw, used = synthesize_segment(txt, voice, rate_pct, engine=active_engine)
-        if used != active_engine:
-            active_engine = used  # Jaga suara tetap seragam untuk seluruh rekaman
-        return AudioSegment.from_file(io.BytesIO(raw), format="mp3")
+    # 1. Buat muqaddimah dulu untuk mendeteksi mesin suara aktif (fast-fail bila edge-tts macet)
+    muq_bytes, active_engine = synthesize_segment(
+        cfg["muqaddimah_ar"], voice, rate_pct, engine=engine_pref
+    )
+    raw_map: dict[str, bytes] = {cfg["muqaddimah_ar"]: muq_bytes}
+
+    # 2. Sintesis semua potongan teks unik secara paralel (6 sekaligus)
+    ord_labels = [
+        f"{cfg['ord_prefix_ar']} {ARABIC_ORD[idx]}"
+        if idx < len(ARABIC_ORD)
+        else f"{cfg['ord_prefix_ar']} {idx + 1}"
+        for idx in range(len(cfg["items"]))
+    ]
+    all_texts = [cfg["penutup_ar"], *ord_labels, *cfg["items"]]
+    unique_texts = [t for t in dict.fromkeys(all_texts) if t not in raw_map]
+
+    if unique_texts:
+        def _worker(txt: str) -> tuple[str, bytes]:
+            data, _used = synthesize_segment(txt, voice, rate_pct, engine=active_engine)
+            return txt, data
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+            for txt, data in pool.map(_worker, unique_texts):
+                raw_map[txt] = data
+
+    # 3. Rangkai audio + jeda hening & ekspor bitrate 48k agar cepat dan ringan di HP
+    def to_seg(txt: str) -> AudioSegment:
+        return AudioSegment.from_file(io.BytesIO(raw_map[txt]), format="mp3")
 
     combined = AudioSegment.silent(duration=300)
-
-    # Muqaddimah
-    combined += synth_seg(cfg["muqaddimah_ar"])
+    combined += to_seg(cfg["muqaddimah_ar"])
     combined += AudioSegment.silent(duration=2500)
 
-    # Item demi item (tiap item disintesis 1x lalu diulang di timeline agar cepat)
-    for idx, item_text in enumerate(cfg["items"]):
-        ord_label = f"{cfg['ord_prefix_ar']} {ARABIC_ORD[idx]}" if idx < len(ARABIC_ORD) else f"{cfg['ord_prefix_ar']} {idx + 1}"
-        combined += synth_seg(ord_label)
+    for ord_label, item_text in zip(ord_labels, cfg["items"]):
+        combined += to_seg(ord_label)
         combined += AudioSegment.silent(duration=1000)
 
-        item_seg = synth_seg(item_text)
+        item_seg = to_seg(item_text)
         for rep in range(repeat_count):
             combined += item_seg
             if rep < repeat_count - 1:
@@ -525,12 +545,11 @@ def build_full_dictation_mp3(
 
         combined += AudioSegment.silent(duration=write_pause_s * 1000)
 
-    # Penutup
-    combined += synth_seg(cfg["penutup_ar"])
+    combined += to_seg(cfg["penutup_ar"])
     combined += AudioSegment.silent(duration=500)
 
     out = io.BytesIO()
-    combined.export(out, format="mp3", bitrate="64k")
+    combined.export(out, format="mp3", bitrate="48k")
     label = f"edge-tts ({voice})" if active_engine == "edge" else "gTTS (Arab)"
     return out.getvalue(), label
 
@@ -561,7 +580,7 @@ def build_single_item_mp3(
     combined += AudioSegment.silent(duration=250)
 
     out = io.BytesIO()
-    combined.export(out, format="mp3", bitrate="64k")
+    combined.export(out, format="mp3", bitrate="48k")
     return out.getvalue(), label
 
 
@@ -595,8 +614,6 @@ def render_audio_section(bab: str, level_id: str, cfg: dict) -> str:
     ext_kind, ext_data, ext_mime = find_external_audio(cfg)
     status_label = "Generator TTS otomatis"
 
-    # Pengaturan TTS (dipakai oleh audio penuh maupun putar per nomor)
-    default_voice_label = list(VOICE_OPTIONS.keys())[0]
     with st.expander("⚙️ Pengaturan Suara Otomatis (Opsional)", expanded=False):
         c_v, c_r = st.columns(2)
         with c_v:
@@ -645,7 +662,10 @@ def render_audio_section(bab: str, level_id: str, cfg: dict) -> str:
         status_label = "Google Drive / URL langsung"
     elif ext_kind == "iframe":
         components.iframe(ext_data, height=84, scrolling=False)
-        st.caption("Jika pemutar tidak muncul, pastikan izin link Google Drive diatur ke **Siapa saja yang memiliki tautan — Pelihat**.")
+        st.caption(
+            "Jika pemutar tidak muncul, pastikan izin link Google Drive diatur ke "
+            "**Siapa saja yang memiliki tautan — Pelihat**."
+        )
         status_label = "Google Drive (iframe preview)"
     else:
         st.caption(
@@ -661,7 +681,7 @@ def render_audio_section(bab: str, level_id: str, cfg: dict) -> str:
                 use_container_width=True,
             )
         if gen_clicked:
-            with st.spinner("Sedang membuat audio dikte (biasanya 10–30 detik saat pertama kali)..."):
+            with st.spinner("Sedang membuat audio dikte (biasanya 5–15 detik saat pertama kali)..."):
                 try:
                     mp3_bytes, engine_used = build_full_dictation_mp3(
                         bab=bab,
@@ -700,7 +720,10 @@ def render_audio_section(bab: str, level_id: str, cfg: dict) -> str:
 
     # Panel Putar Ulang Per Nomor (di luar st.form agar aman dari error Streamlit)
     active_item_key = f"active_item_audio_b{bab}_l{level_id}"
-    with st.expander("🔁 Putar Ulang Per Nomor (Klik nomor untuk mendengarkan)", expanded=(ext_kind is None and not has_audio_merger())):
+    with st.expander(
+        "🔁 Putar Ulang Per Nomor (Klik nomor untuk mendengarkan)",
+        expanded=(ext_kind is None and not has_audio_merger()),
+    ):
         n_items = len(cfg["items"])
         n_cols = 5 if n_items >= 10 else (4 if n_items >= 5 else 3)
         cols = st.columns(n_cols)
@@ -839,7 +862,7 @@ def evaluate_submission(expected_items: list[str], student_items: list[str]) -> 
 def get_ai_feedback(details: list[dict], level_label: str) -> str | None:
     api_key = get_secret("GEMINI_API_KEY")
     if not api_key:
-        return None
+        return "_GEMINI_API_KEY belum diisi di Streamlit Secrets._"
 
     wrong_items = [d for d in details if not d["is_ok"]]
     if not wrong_items:
@@ -859,7 +882,7 @@ def get_ai_feedback(details: list[dict], level_label: str) -> str | None:
         "Hindari pengantar panjang."
     )
 
-    model_name = get_secret("GEMINI_MODEL", "gemini-2.5-flash")
+    model_name = get_secret("GEMINI_MODEL", "gemini-3.8-flash")
     try:
         from google import genai
 
@@ -868,9 +891,15 @@ def get_ai_feedback(details: list[dict], level_label: str) -> str | None:
         return (resp.text or "").strip() or None
     except Exception as exc:
         err_msg = str(exc)
-        if any(code in err_msg for code in ("400", "404", "429", "503", "RESOURCE_EXHAUSTED", "UNAVAILABLE")):
-            return "_Umpan balik AI sedang tidak tersedia sementara (kendala kuota/server API). Nilai dan koreksi kata di atas sudah tersimpan akurat._"
-        return f"_Umpan balik AI tidak dapat dimuat saat ini ({html.escape(err_msg[:90])})._"
+        if "404" in err_msg:
+            return f"_Model `{html.escape(model_name)}` tidak ditemukan (HTTP 404). Cek nilai `GEMINI_MODEL` di Secrets._"
+        if "400" in err_msg or "API_KEY_INVALID" in err_msg:
+            return "_`GEMINI_API_KEY` tidak valid (HTTP 400). Periksa kembali salinan kunci API di Secrets._"
+        if "429" in err_msg or "RESOURCE_EXHAUSTED" in err_msg:
+            return "_Kuota API Gemini sedang habis/terbatas (HTTP 429). Coba lagi beberapa saat. Skor di layar tetap valid._"
+        if "503" in err_msg or "UNAVAILABLE" in err_msg:
+            return "_Server Gemini sedang padat sementara (HTTP 503). Coba kirim ulang sebentar lagi. Skor di layar tetap valid._"
+        return f"_Umpan balik AI gagal dimuat ({html.escape(err_msg[:140])})._"
 
 
 def send_to_gsheet(bab: str, level_label: str, jawaban_gabungan: str, res: dict) -> tuple[bool, str]:
@@ -878,6 +907,13 @@ def send_to_gsheet(bab: str, level_label: str, jawaban_gabungan: str, res: dict)
     token = get_secret("GSHEET_TOKEN") or get_secret("SHEET_TOKEN")
     if not webapp_url:
         return False, "GSHEET_WEBAPP_URL belum diatur di Streamlit Secrets."
+
+    if "script.google.com/macros/s/" not in webapp_url or not webapp_url.rstrip("/").endswith("/exec"):
+        return (
+            False,
+            "Format GSHEET_WEBAPP_URL salah. Gunakan URL Web app Apps Script yang diawali "
+            "https://script.google.com/macros/s/ dan diakhiri /exec (bukan link spreadsheet /edit atau /dev).",
+        )
 
     payload = {
         "token": token,
@@ -894,10 +930,30 @@ def send_to_gsheet(bab: str, level_label: str, jawaban_gabungan: str, res: dict)
     }
 
     try:
-        r = requests.post(webapp_url, json=payload, timeout=15)
+        r = requests.post(webapp_url, json=payload, timeout=20, allow_redirects=True)
         if r.status_code == 200:
+            body = r.text.strip()
+            ctype = r.headers.get("Content-Type", "").lower()
+            if "json" in ctype or body.startswith("{"):
+                try:
+                    resp_json = r.json()
+                except ValueError:
+                    return False, f"Respons Google Sheets bukan JSON valid: {body[:120]}"
+                if (
+                    resp_json.get("status") == "ok"
+                    or resp_json.get("ok") is True
+                    or resp_json.get("result") == "success"
+                ):
+                    return True, "Hasil berhasil direkam ke rekap."
+                return False, f"Ditolak Apps Script: {resp_json.get('message', body[:120])}"
+            if "<html" in body.lower() or "accounts.google.com" in r.url:
+                return (
+                    False,
+                    "Apps Script mengarah ke halaman HTML/login. Pastikan deployment diset: "
+                    "Execute as = Me, Who has access = Anyone.",
+                )
             return True, "Hasil berhasil direkam ke rekap."
-        return False, f"Gagal menyimpan ke rekap (HTTP {r.status_code})."
+        return False, f"Gagal menyimpan ke rekap (HTTP {r.status_code}) — URL respons: {r.url[:90]}"
     except Exception as exc:
         return False, f"Gagal menghubungi Google Sheets ({exc})."
 
@@ -956,7 +1012,7 @@ def render_admin_panel(bab: str):
             for i, ans in enumerate(cfg["items"], start=1):
                 st.markdown(f'<div class="rtl-box">{i}. {html.escape(ans)}</div>', unsafe_allow_html=True)
 
-    st.info("Rekap lengkap pengerjaan mahasiswa tersimpan otomatis di spreadsheet **Rekap kharitah imla** pada kolom `Latihan = istimai`.")
+    st.info("Rekap lengkap pengerjaan mahasiswa tersimpan otomatis di Google Sheets pada kolom `Latihan = istimai`.")
 
 
 # ---------------------------------------------------------------------------
@@ -1030,10 +1086,8 @@ def main():
         unsafe_allow_html=True,
     )
 
-    # Audio Dikte Utama (Otomatis / Manual) + Putar Ulang Per Nomor
     render_audio_section(bab, selected_level_id, cfg)
 
-    # Formulir Jawaban
     if "logged_hashes" not in st.session_state:
         st.session_state["logged_hashes"] = set()
 
