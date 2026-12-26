@@ -1,0 +1,7 @@
+streamlit
+requests
+google-genai
+edge-tts
+gTTS
+pydub
+audioop-lts; python_version >= "3.13"
